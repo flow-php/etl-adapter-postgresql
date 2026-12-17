@@ -7,13 +7,16 @@ namespace Flow\ETL\Adapter\PostgreSql\Tests\Integration\IO\Extractor;
 use Flow\ETL\Adapter\PostgreSql\IO\Extractor\PostgreSqlCursorExtractor;
 use Flow\ETL\Adapter\PostgreSql\IO\Extractor\PostgreSqlKeySetExtractor;
 use Flow\ETL\Adapter\PostgreSql\IO\Extractor\PostgreSqlLimitOffsetExtractor;
+use Flow\ETL\Adapter\PostgreSql\IO\Extractor\PostgreSqlStreamExtractor;
 use Flow\ETL\Adapter\PostgreSql\Tests\Context\IdsTableContext;
 use Flow\ETL\Adapter\PostgreSql\Tests\IntegrationTestCase;
 use Flow\ETL\Tests\Mother\RowsMother;
+use PHPUnit\Framework\Attributes\RequiresFunction;
 
 use function Flow\ETL\Adapter\PostgreSql\from_pgsql_cursor;
 use function Flow\ETL\Adapter\PostgreSql\from_pgsql_key_set;
 use function Flow\ETL\Adapter\PostgreSql\from_pgsql_limit_offset;
+use function Flow\ETL\Adapter\PostgreSql\from_pgsql_stream;
 use function Flow\ETL\Adapter\PostgreSql\pgsql_pagination_key_asc;
 use function Flow\ETL\Adapter\PostgreSql\pgsql_pagination_key_set;
 use function Flow\PostgreSql\DSL\asc;
@@ -100,6 +103,34 @@ final class PostgreSqlExtractorBatchContractTest extends IntegrationTestCase
 
         self::assertExtractorHonoursBatchContract(
             fn(): PostgreSqlLimitOffsetExtractor => from_pgsql_limit_offset(
+                $this->client,
+                select(col('id'))->from(table($table))->orderBy(asc(col('id'))),
+            ),
+            RowsMother::sequentialIds(5),
+        );
+    }
+
+    #[RequiresFunction('pg_set_chunked_rows_size')]
+    public function test_stream_extractor_honours_its_maximum(): void
+    {
+        $table = IdsTableContext::create($this->client, 'flow_postgresql_batch_contract_test', 5);
+
+        self::assertExtractorHonoursMaximum(
+            fn(int $maximum): PostgreSqlStreamExtractor => from_pgsql_stream(
+                $this->client,
+                select(col('id'))->from(table($table))->orderBy(asc(col('id'))),
+            )->withMaximum($maximum),
+            3,
+        );
+    }
+
+    #[RequiresFunction('pg_set_chunked_rows_size')]
+    public function test_stream_extractor_honours_the_batch_contract(): void
+    {
+        $table = IdsTableContext::create($this->client, 'flow_postgresql_batch_contract_test', 5);
+
+        self::assertExtractorHonoursBatchContract(
+            fn(): PostgreSqlStreamExtractor => from_pgsql_stream(
                 $this->client,
                 select(col('id'))->from(table($table))->orderBy(asc(col('id'))),
             ),
