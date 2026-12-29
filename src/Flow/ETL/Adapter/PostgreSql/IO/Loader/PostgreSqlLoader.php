@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace Flow\ETL\Adapter\PostgreSql\IO\Loader;
 
+use Flow\ETL\Adapter\PostgreSql\Foundation\Exception\TypeMappingException;
 use Flow\ETL\Adapter\PostgreSql\IO\Loader\LoaderOptions\DeleteOptions;
 use Flow\ETL\Adapter\PostgreSql\IO\Loader\LoaderOptions\InsertOptions;
 use Flow\ETL\Adapter\PostgreSql\IO\Loader\LoaderOptions\UpdateOptions;
 use Flow\ETL\Adapter\PostgreSql\IO\Loader\QueryBuilder\DeleteQueryBuilder;
 use Flow\ETL\Adapter\PostgreSql\IO\Loader\QueryBuilder\InsertQueryBuilder;
 use Flow\ETL\Adapter\PostgreSql\IO\Loader\QueryBuilder\UpdateQueryBuilder;
-use Flow\ETL\Adapter\PostgreSql\Values\Schema\TypesMap;
 use Flow\ETL\Foundation\Describe\Description;
 use Flow\ETL\Foundation\Describe\Rebuild;
 use Flow\ETL\Foundation\Exception\InvalidArgumentException;
@@ -19,18 +19,41 @@ use Flow\ETL\IO\Loader\Datastore\DatastoreLoader;
 use Flow\ETL\Values\Column\Backend;
 use Flow\ETL\Values\Rows;
 use Flow\PostgreSql\Client\Client;
+use Flow\PostgreSql\Client\Exception\QueryException;
+use Flow\PostgreSql\QueryBuilder\QualifiedIdentifier;
+use Flow\PostgreSql\QueryBuilder\Sql;
 use SensitiveParameter;
 use Throwable;
 
+use function array_map;
+use function count;
+use function Flow\PostgreSql\DSL\and_;
+use function Flow\PostgreSql\DSL\cast;
+use function Flow\PostgreSql\DSL\col;
+use function Flow\PostgreSql\DSL\column_type_custom;
+use function Flow\PostgreSql\DSL\cte;
+use function Flow\PostgreSql\DSL\eq;
+use function Flow\PostgreSql\DSL\gt;
+use function Flow\PostgreSql\DSL\is_true;
+use function Flow\PostgreSql\DSL\literal;
+use function Flow\PostgreSql\DSL\not_;
+use function Flow\PostgreSql\DSL\select;
+use function Flow\PostgreSql\DSL\table;
+use function Flow\PostgreSql\DSL\with;
+use function Flow\Types\DSL\type_string;
+use function implode;
 use function intdiv;
 use function max;
 use function sprintf;
+use function str_replace;
 
 /**
  * Only INSERT is chunked: UPDATE/DELETE issue one statement per row and never reach the bind cap.
  */
 final class PostgreSqlLoader implements DatastoreLoader
 {
+    private ?TableConverters $tableConverters = null;
+
     private ?DeleteOptions $deleteOptions = null;
 
     private ?PostgreSqlEncoder $encoder = null;
@@ -44,11 +67,7 @@ final class PostgreSqlLoader implements DatastoreLoader
     public function __construct(
         private readonly Client $client,
         private readonly string $table,
-        private TypesMap $typesMap = new TypesMap(),
-    ) {
-        $this->client->converters()->register(new EnumConverter());
-        $this->client->converters()->register(new XMLConverter());
-    }
+    ) {}
 
     public static function fromDescription(#[SensitiveParameter] array $data, Rebuild $rebuild): static
     {
@@ -101,18 +120,54 @@ final class PostgreSqlLoader implements DatastoreLoader
         return $this;
     }
 
-    public function withTypesMap(TypesMap $typesMap): self
-    {
-        $this->typesMap = $typesMap;
-
-        return $this;
-    }
-
     public function withUpdateOptions(UpdateOptions $options): self
     {
         $this->updateOptions = $options;
 
         return $this;
+    }
+
+    private function tableConverters(): TableConverters
+    {
+        return $this->tableConverters ??= $this->convertersFromCatalog();
+    }
+
+    private function convertersFromCatalog(): TableConverters
+    {
+        $typeNames = [];
+
+        foreach ($this->client->fetchAll($this->columnTypesQuery()) as $row) {
+            $typeNames[type_string()->assert($row['column_name'])] = type_string()->assert($row['type_name']);
+        }
+
+        return new TableConverters($typeNames, $this->client->converters());
+    }
+
+    private function columnTypesQuery(): Sql
+    {
+        $table = implode('.', array_map(
+            static fn(string $part): string => '"' . str_replace('"', '""', $part) . '"',
+            QualifiedIdentifier::parse($this->table)->parts(),
+        ));
+
+        $columns = select(col('attname', 'a')->as('column_name'), col('typname', 't'), col('typbasetype', 't'))
+            ->from(table('pg_attribute', 'pg_catalog')->as('a'))
+            ->join(table('pg_type', 'pg_catalog')->as('t'), eq(col('oid', 't'), col('atttypid', 'a')))
+            ->where(and_(
+                eq(col('attrelid', 'a'), cast(literal($table), column_type_custom('regclass'))),
+                gt(col('attnum', 'a'), literal(0)),
+                not_(is_true(col('attisdropped', 'a'))),
+            ));
+        $baseTypes = select(col('column_name', 'c'), col('typname', 'b'), col('typbasetype', 'b'))
+            ->from(table('column_types')->as('c'))
+            ->join(table('pg_type', 'pg_catalog')->as('b'), eq(col('oid', 'b'), col('base_type', 'c')));
+
+        // a result column of a domain type is reported with the final base type, so the write uses that type too
+        return with(cte('column_types', $columns->unionAll($baseTypes), ['column_name', 'type_name', 'base_type']))
+            ->recursive()
+            ->select(col('column_name'), col('type_name'))
+            ->from(table('column_types'))
+            ->where(eq(col('base_type'), literal(0)));
     }
 
     private function encoder(): PostgreSqlEncoder
@@ -128,30 +183,23 @@ final class PostgreSqlLoader implements DatastoreLoader
             throw new RuntimeException('DeleteOptions must be set for DELETE operation');
         }
 
-        $builder = new DeleteQueryBuilder($this->table, $this->typesMap);
-        $schema = $rows->schema();
+        $builder = new DeleteQueryBuilder($this->table);
+        $tableConverters = $this->tableConverters();
 
         foreach ($this->encoder()->encode($rows) as $values) {
-            [$query, $params] = $builder->build($values, $schema, $deleteOptions);
+            [$query, $params] = $builder->build($values, $tableConverters, $deleteOptions);
             $this->client->execute($query, $params);
         }
     }
 
     private function insertRows(Rows $rows): void
     {
+        $tableConverters = $this->tableConverters();
         // PQ_QUERY_PARAM_MAX_LIMIT: an INSERT binds one parameter per column per row
         $maxRows = max(1, intdiv(65_535, $rows->schema()->count()));
 
         if ($rows->count() <= $maxRows) {
-            $builder = new InsertQueryBuilder($this->table, $this->typesMap);
-            [$query, $params] = $builder->build(
-                $this->encoder()->columns($rows),
-                $rows->count(),
-                $rows->schema(),
-                $this->client->converters(),
-                $this->insertOptions,
-            );
-            $this->client->execute($query, $params);
+            $this->insertStatement($rows, 0, $tableConverters);
 
             return;
         }
@@ -164,16 +212,11 @@ final class PostgreSqlLoader implements DatastoreLoader
         }
 
         try {
+            $insertedRows = 0;
+
             foreach ($rows->chunks($maxRows) as $chunk) {
-                $builder = new InsertQueryBuilder($this->table, $this->typesMap);
-                [$query, $params] = $builder->build(
-                    $this->encoder()->columns($chunk),
-                    $chunk->count(),
-                    $chunk->schema(),
-                    $this->client->converters(),
-                    $this->insertOptions,
-                );
-                $this->client->execute($query, $params);
+                $this->insertStatement($chunk, $insertedRows, $tableConverters);
+                $insertedRows += $chunk->count();
             }
 
             if ($ownTransaction) {
@@ -185,6 +228,38 @@ final class PostgreSqlLoader implements DatastoreLoader
             }
 
             throw $failure;
+        }
+    }
+
+    private function insertStatement(Rows $rows, int $insertedRows, TableConverters $tableConverters): void
+    {
+        [$query, $params] = new InsertQueryBuilder($this->table)->build(
+            $this->encoder()->columns($rows),
+            $rows->count(),
+            $tableConverters,
+            $this->insertOptions,
+        );
+
+        try {
+            $this->client->execute($query, $params);
+        } catch (QueryException $e) {
+            $names = $rows->schema()->names();
+            $index = ($e->error()->parameterNumber ?? 0) - 1;
+
+            if ($index < 0 || $index >= ($rows->count() * count($names))) {
+                throw $e;
+            }
+
+            $column = $names[$index % count($names)];
+            $row = intdiv($index, count($names));
+
+            throw TypeMappingException::refusedByPostgreSql(
+                $column,
+                $tableConverters->typeName($column),
+                $insertedRows + $row + 1,
+                $this->encoder()->columns($rows->slice($row, 1))[$column][0],
+                $e,
+            );
         }
     }
 
@@ -220,11 +295,11 @@ final class PostgreSqlLoader implements DatastoreLoader
             throw new RuntimeException('UpdateOptions must be set for UPDATE operation');
         }
 
-        $builder = new UpdateQueryBuilder($this->table, $this->typesMap);
-        $schema = $rows->schema();
+        $builder = new UpdateQueryBuilder($this->table);
+        $tableConverters = $this->tableConverters();
 
         foreach ($this->encoder()->encode($rows) as $values) {
-            [$query, $params] = $builder->build($values, $schema, $updateOptions);
+            [$query, $params] = $builder->build($values, $tableConverters, $updateOptions);
 
             if ($query !== null) {
                 $this->client->execute($query, $params);
